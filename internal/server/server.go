@@ -3,21 +3,27 @@ package server
 import (
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"strconv"
-
 	"github.com/stockyard-dev/stockyard-checkout/internal/store"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 )
 
 type Server struct {
-	store  *store.Store
-	port   int
-	limits Limits
-	mux    *http.ServeMux
+	store   *store.Store
+	port    int
+	limits  Limits
+	mux     *http.ServeMux
+	dataDir string
+	pCfg    map[string]json.RawMessage
 }
 
-func New(s *store.Store, port int, limits Limits) *Server {
-	srv := &Server{store: s, port: port, limits: limits, mux: http.NewServeMux()}
+func New(s *store.Store, port int, limits Limits, dataDir string) *Server {
+	srv := &Server{store: s, port: port, limits: limits, mux: http.NewServeMux(), dataDir: dataDir}
+	srv.loadPersonalConfig()
 	srv.routes()
 	return srv
 }
@@ -39,14 +45,23 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /ui", s.hUI)
 	s.mux.HandleFunc("GET /ui/", s.hUI)
 	s.mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/" { http.Redirect(w, r, "/ui", 307); return }
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/ui", 307)
+			return
+		}
 		http.NotFound(w, r)
 	})
+	s.mux.HandleFunc("GET /api/config", s.configHandler)
+	s.mux.HandleFunc("GET /api/extras/{resource}", s.listExtras)
+	s.mux.HandleFunc("GET /api/extras/{resource}/{id}", s.getExtras)
+	s.mux.HandleFunc("PUT /api/extras/{resource}/{id}", s.putExtras)
 }
 
 func (s *Server) hListItems(w http.ResponseWriter, r *http.Request) {
 	items, _ := s.store.ListItems(r.URL.Query().Get("category"), r.URL.Query().Get("q"))
-	if items == nil { items = []store.Item{} }
+	if items == nil {
+		items = []store.Item{}
+	}
 	j(w, 200, items)
 }
 
@@ -55,9 +70,16 @@ func (s *Server) hCreateItem(w http.ResponseWriter, r *http.Request) {
 		j(w, 402, map[string]string{"error": fmt.Sprintf("Free tier limit: %d items", s.limits.MaxItems)})
 		return
 	}
-	var body struct{ Name string `json:"name"`; Category string `json:"category"`; Notes string `json:"notes"` }
+	var body struct {
+		Name     string `json:"name"`
+		Category string `json:"category"`
+		Notes    string `json:"notes"`
+	}
 	json.NewDecoder(r.Body).Decode(&body)
-	if body.Name == "" { j(w, 400, map[string]string{"error": "name required"}); return }
+	if body.Name == "" {
+		j(w, 400, map[string]string{"error": "name required"})
+		return
+	}
 	id, _ := s.store.CreateItem(body.Name, body.Category, body.Notes)
 	j(w, 201, map[string]any{"id": id, "name": body.Name})
 }
@@ -86,7 +108,10 @@ func (s *Server) hCheckOut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, err := s.store.CheckOut(body.ItemID, body.Borrower, body.Email, body.DueDate, body.Notes)
-	if err != nil { j(w, 409, map[string]string{"error": err.Error()}); return }
+	if err != nil {
+		j(w, 409, map[string]string{"error": err.Error()})
+		return
+	}
 	j(w, 201, map[string]any{"loan_id": id})
 }
 
@@ -99,7 +124,9 @@ func (s *Server) hCheckIn(w http.ResponseWriter, r *http.Request) {
 func (s *Server) hListLoans(w http.ResponseWriter, r *http.Request) {
 	active := r.URL.Query().Get("active") != "false"
 	loans, _ := s.store.ListLoans(active)
-	if loans == nil { loans = []store.Loan{} }
+	if loans == nil {
+		loans = []store.Loan{}
+	}
 	j(w, 200, loans)
 }
 
@@ -140,3 +167,70 @@ function hideModal(){document.getElementById('checkoutModal').style.display='non
 async function doCheckout(){const n=document.getElementById('coName').value;if(!n){alert('Name required');return}await fetch('/api/checkout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_id:checkoutItemId,borrower_name:n,borrower_email:document.getElementById('coEmail').value,due_date:document.getElementById('coDue').value})});hideModal();load()}
 async function checkin(id){await fetch('/api/checkin/'+id,{method:'POST'});load()}
 load();</script></body></html>`
+
+// ─── personalization (auto-added) ──────────────────────────────────
+
+func (s *Server) loadPersonalConfig() {
+	path := filepath.Join(s.dataDir, "config.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var cfg map[string]json.RawMessage
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		log.Printf("checkout: warning: could not parse config.json: %v", err)
+		return
+	}
+	s.pCfg = cfg
+	log.Printf("checkout: loaded personalization from %s", path)
+}
+
+func (s *Server) configHandler(w http.ResponseWriter, r *http.Request) {
+	if s.pCfg == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte("{}"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(s.pCfg)
+}
+
+func (s *Server) listExtras(w http.ResponseWriter, r *http.Request) {
+	resource := r.PathValue("resource")
+	all := s.store.AllExtras(resource)
+	out := make(map[string]json.RawMessage, len(all))
+	for id, data := range all {
+		out[id] = json.RawMessage(data)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(out)
+}
+
+func (s *Server) getExtras(w http.ResponseWriter, r *http.Request) {
+	resource := r.PathValue("resource")
+	id := r.PathValue("id")
+	data := s.store.GetExtras(resource, id)
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(data))
+}
+
+func (s *Server) putExtras(w http.ResponseWriter, r *http.Request) {
+	resource := r.PathValue("resource")
+	id := r.PathValue("id")
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, `{"error":"read body"}`, 400)
+		return
+	}
+	var probe map[string]any
+	if err := json.Unmarshal(body, &probe); err != nil {
+		http.Error(w, `{"error":"invalid json"}`, 400)
+		return
+	}
+	if err := s.store.SetExtras(resource, id, string(body)); err != nil {
+		http.Error(w, `{"error":"save failed"}`, 500)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{"ok":"saved"}`))
+}
